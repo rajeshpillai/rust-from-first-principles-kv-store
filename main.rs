@@ -1,13 +1,16 @@
-// stage 08 — two implementations, one caller.
+// stage 09 — the store, on a socket. Still one connection at a time.
 //
-//   rustc --edition 2024 -O main.rs -o store && ./store
+//   rustc --edition 2024 -O main.rs -o server && ./server 127.0.0.1:7878 map
+//   (then: nc 127.0.0.1 7878, and type SET k v / GET k / QUIT)
 //
-// diff against stage-07: the concrete Store became a trait with two implementations, and
-// apply() now takes `&mut dyn Store` — so the command layer above it did not have to change
-// at all. That is the thing the interface buys.
+// diff against stage-08: an accept loop and a line protocol. The store and the command layer
+// are untouched. Note what the loop does NOT do — nothing else is read until serve() returns,
+// which is the failure this stage exists to show.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
 use std::num::ParseIntError;
 use std::time::{Duration, Instant};
 
@@ -162,22 +165,47 @@ pub fn apply(store: &mut dyn Store, cmd: Cmd) -> String {
     }
 }
 
-fn main() {
-    println!("a reference to a concrete type : {} bytes", size_of::<&MapStore>());
-    println!("a reference to a trait object  : {} bytes  (pointer + vtable)",
-             size_of::<&dyn Store>());
-    println!();
+// ── the accept loop, with nothing hiding it ─────────────────────────────────
 
-    // Same commands, both backends, chosen at run time.
-    for name in ["map", "vec"] {
-        let mut store: Box<dyn Store> = match name {
-            "vec" => Box::new(VecStore::default()),
-            _ => Box::new(MapStore::default()),
+fn serve(stream: TcpStream, store: &mut dyn Store) -> io::Result<()> {
+    let peer = stream.peer_addr()?;
+    println!("[server] {peer} connected");
+    // The reader borrows the stream; the writer needs its own handle to the same socket.
+    // try_clone does not copy the socket — it dups the file descriptor.
+    let mut writer = stream.try_clone()?;
+    let reader = BufReader::new(stream);
+
+    for line in reader.lines() {
+        let line = line?;                       // a connection can drop mid-stream
+        if line.trim().eq_ignore_ascii_case("QUIT") { break; }
+        let reply = match parse(&line) {
+            Ok(cmd) => apply(store, cmd),
+            Err(e) => format!("ERR {e}"),
         };
-        println!("--- {} ---", store.name());
-        for line in ["SET user:42 rajesh", "GET user:42", "GET user:99", "DEL user:42"] {
-            print!("{:<22} ", format!("{line:?}"));
-            println!("-> {}", apply(store.as_mut(), parse(line).unwrap()));
-        }
+        writeln!(writer, "{reply}")?;
+        writer.flush()?;
     }
+    println!("[server] {peer} disconnected");
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let addr = std::env::args().nth(1).unwrap_or_else(|| "127.0.0.1:7878".into());
+    let backend = std::env::args().nth(2).unwrap_or_else(|| "map".into());
+
+    // The run-time choice, in full view. Both arms produce a different concrete type and both
+    // coerce to the same Box<dyn Store> — which is the only reason one variable holds either.
+    let mut store: Box<dyn Store> = match backend.as_str() {
+        "vec" => Box::new(VecStore::default()),
+        "map" => Box::new(MapStore::default()),
+        other => { eprintln!("unknown backend {other:?} (expected: map, vec)"); std::process::exit(2); }
+    };
+
+    let listener = TcpListener::bind(&addr)?;
+    println!("[server] listening on {addr}, backend {}, one connection at a time", store.name());
+
+    for stream in listener.incoming() {
+        serve(stream?, store.as_mut())?;
+    }
+    Ok(())
 }
