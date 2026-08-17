@@ -1,64 +1,86 @@
-// stage 07 — commands from outside, and what can go wrong.
+// stage 08 — two implementations, one caller.
 //
-// diff against stage-06: the values gained an expiry, and a parser arrived. Input now comes
-// from somewhere we do not control, which is the whole reason Result appears.
+//   rustc --edition 2024 -O main.rs -o store && ./store
 //
-//   rustc --edition 2024 main.rs -o store && ./store
-//
-// This is the first stage of one program that grows for five lectures. Every stage compiles
-// and runs on its own, and `diff` between two stages is exactly what that lecture added.
+// diff against stage-07: the concrete Store became a trait with two implementations, and
+// apply() now takes `&mut dyn Store` — so the command layer above it did not have to change
+// at all. That is the thing the interface buys.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::num::ParseIntError;
 use std::time::{Duration, Instant};
 
-/// A value, and optionally the moment it stops being visible.
-///
-/// Expiry is LAZY: the entry stops being RETURNED at its deadline, but it still occupies
-/// memory until something overwrites or deletes it. Nothing here sweeps. Redis, which also
-/// expires lazily on read, therefore samples keys in the background — without that second
-/// half a store full of expired keys never gives the memory back.
+// ── the storage, now an interface ───────────────────────────────────────────
+//
+// The trait did not arrive because Rust has traits. It arrived because there are two
+// implementations and one caller, and without it the caller has to pick one.
+//
+// Object-safe on purpose: every method takes &self or &mut self, none is generic, none
+// returns Self. That is what lets stage 10 hold one as `dyn Store` and choose the backend
+// when the program starts rather than when it compiles.
+
 struct Entry {
     value: String,
     expires: Option<Instant>,
 }
 
 impl Entry {
+    fn new(value: String, ttl: Option<Duration>) -> Self {
+        Entry { value, expires: ttl.map(|d| Instant::now() + d) }
+    }
     fn live(&self) -> bool {
         self.expires.is_none_or(|t| Instant::now() < t)
     }
 }
 
-pub struct Store {
-    data: HashMap<String, Entry>,
+pub trait Store {
+    fn set(&mut self, key: String, value: String, ttl: Option<Duration>);
+    fn get(&self, key: &str) -> Option<&str>;
+    fn del(&mut self, key: &str) -> bool;
+    fn len(&self) -> usize;
+    fn name(&self) -> &'static str;
 }
 
-impl Store {
-    pub fn new() -> Self {
-        Store { data: HashMap::new() }
-    }
+#[derive(Default)]
+pub struct MapStore { data: HashMap<String, Entry> }
 
-    /// Takes ownership of both, because the store KEEPS them. That is lecture 2's rule
-    /// arriving in an API signature for the first time.
-    pub fn set(&mut self, key: String, value: String, ttl: Option<Duration>) {
-        self.data.insert(key, Entry { value, expires: ttl.map(|d| Instant::now() + d) });
+impl Store for MapStore {
+    fn set(&mut self, k: String, v: String, ttl: Option<Duration>) {
+        self.data.insert(k, Entry::new(v, ttl));
     }
+    fn get(&self, k: &str) -> Option<&str> {
+        self.data.get(k).filter(|e| e.live()).map(|e| e.value.as_str())
+    }
+    fn del(&mut self, k: &str) -> bool { self.data.remove(k).is_some_and(|e| e.live()) }
+    fn len(&self) -> usize { self.data.values().filter(|e| e.live()).count() }
+    fn name(&self) -> &'static str { "MapStore" }
+}
 
-    /// Hands back a borrow. The caller reads it; the store still owns the String.
-    pub fn get(&self, key: &str) -> Option<&str> {
-        self.data.get(key).filter(|e| e.live()).map(|e| e.value.as_str())
-    }
+/// The one that shows why the first exists: every lookup walks the list.
+#[derive(Default)]
+pub struct VecStore { data: Vec<(String, Entry)> }
 
-    /// A key that had already expired was not visible, so removing it is not a deletion the
-    /// caller can observe. GET answered (nil); DEL must answer 0.
-    pub fn del(&mut self, key: &str) -> bool {
-        self.data.remove(key).is_some_and(|e| e.live())
+impl Store for VecStore {
+    fn set(&mut self, k: String, v: String, ttl: Option<Duration>) {
+        let e = Entry::new(v, ttl);
+        match self.data.iter_mut().find(|(kk, _)| *kk == k) {
+            Some(slot) => slot.1 = e,
+            None => self.data.push((k, e)),
+        }
     }
-
-    pub fn len(&self) -> usize {
-        self.data.values().filter(|e| e.live()).count()
+    fn get(&self, k: &str) -> Option<&str> {
+        self.data.iter().find(|(kk, _)| kk == k).filter(|(_, e)| e.live())
+            .map(|(_, e)| e.value.as_str())
     }
+    fn del(&mut self, k: &str) -> bool {
+        match self.data.iter().position(|(kk, _)| kk == k) {
+            Some(i) => self.data.remove(i).1.live(),
+            None => false,
+        }
+    }
+    fn len(&self) -> usize { self.data.iter().filter(|(_, e)| e.live()).count() }
+    fn name(&self) -> &'static str { "VecStore" }
 }
 
 // ── what can go wrong, counted ──────────────────────────────────────────────
@@ -126,7 +148,7 @@ pub fn parse(line: &str) -> Result<Cmd, CmdError> {
     }
 }
 
-pub fn apply(store: &mut Store, cmd: Cmd) -> String {
+pub fn apply(store: &mut dyn Store, cmd: Cmd) -> String {
     match cmd {
         Cmd::Set { key, value, ttl } => {
             store.set(key, value, ttl.map(Duration::from_secs));
@@ -141,27 +163,21 @@ pub fn apply(store: &mut Store, cmd: Cmd) -> String {
 }
 
 fn main() {
-    let mut store = Store::new();
-
-    for line in ["SET user:42 rajesh", "GET user:42", "SET user:43 amit 60",
-                 "SET user:43 amit sixty", "GET", "GET user:99",
-                 "DROP TABLE users", "DEL user:42", ""] {
-        print!("{:<26} ", format!("{line:?}"));
-        match parse(line) {
-            Ok(cmd) => println!("-> {}", apply(&mut store, cmd)),
-            Err(e) => println!("-> ERR {e}"),
-        }
-    }
-
+    println!("a reference to a concrete type : {} bytes", size_of::<&MapStore>());
+    println!("a reference to a trait object  : {} bytes  (pointer + vtable)",
+             size_of::<&dyn Store>());
     println!();
-    for line in ["SET session:1 abc 1", "GET session:1"] {
-        print!("{:<26} ", format!("{line:?}"));
-        println!("-> {}", apply(&mut store, parse(line).unwrap()));
-    }
-    println!("{:<26} sleeping 1.2s...", "");
-    std::thread::sleep(Duration::from_millis(1200));
-    for line in ["GET session:1", "DEL session:1"] {
-        print!("{:<26} ", format!("{line:?}"));
-        println!("-> {}", apply(&mut store, parse(line).unwrap()));
+
+    // Same commands, both backends, chosen at run time.
+    for name in ["map", "vec"] {
+        let mut store: Box<dyn Store> = match name {
+            "vec" => Box::new(VecStore::default()),
+            _ => Box::new(MapStore::default()),
+        };
+        println!("--- {} ---", store.name());
+        for line in ["SET user:42 rajesh", "GET user:42", "GET user:99", "DEL user:42"] {
+            print!("{:<22} ", format!("{line:?}"));
+            println!("-> {}", apply(store.as_mut(), parse(line).unwrap()));
+        }
     }
 }
