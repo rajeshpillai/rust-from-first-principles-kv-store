@@ -1,16 +1,19 @@
-// stage 09 — the store, on a socket. Still one connection at a time.
+// stage 10 — one thread per connection, and the store behind a lock.
 //
 //   rustc --edition 2024 -O main.rs -o server && ./server 127.0.0.1:7878 map
-//   (then: nc 127.0.0.1 7878, and type SET k v / GET k / QUIT)
 //
-// diff against stage-08: an accept loop and a line protocol. The store and the command layer
-// are untouched. Note what the loop does NOT do — nothing else is read until serve() returns,
-// which is the failure this stage exists to show.
+// diff against stage-09: three lines. The store gained Arc<Mutex<..>>, serve() takes a clone
+// of the Arc rather than a &mut, and the accept loop spawns. Each layer does exactly one job:
+//   Arc              many owners, alive until the last thread is done
+//   Mutex            one writer at a time
+//   dyn Store + Send which implementation, and safe to hand to a thread
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::num::ParseIntError;
 use std::time::{Duration, Instant};
 
@@ -167,7 +170,9 @@ pub fn apply(store: &mut dyn Store, cmd: Cmd) -> String {
 
 // ── the accept loop, with nothing hiding it ─────────────────────────────────
 
-fn serve(stream: TcpStream, store: &mut dyn Store) -> io::Result<()> {
+type Shared = Arc<Mutex<dyn Store + Send>>;
+
+fn serve(stream: TcpStream, store: Shared) -> io::Result<()> {
     let peer = stream.peer_addr()?;
     println!("[server] {peer} connected");
     // The reader borrows the stream; the writer needs its own handle to the same socket.
@@ -178,8 +183,10 @@ fn serve(stream: TcpStream, store: &mut dyn Store) -> io::Result<()> {
     for line in reader.lines() {
         let line = line?;                       // a connection can drop mid-stream
         if line.trim().eq_ignore_ascii_case("QUIT") { break; }
+        // The lock is taken for the map operation and released at the end of the statement.
+        // Holding it across the socket write below would put us straight back in stage 09.
         let reply = match parse(&line) {
-            Ok(cmd) => apply(store, cmd),
+            Ok(cmd) => apply(&mut *store.lock().unwrap(), cmd),
             Err(e) => format!("ERR {e}"),
         };
         writeln!(writer, "{reply}")?;
@@ -195,17 +202,26 @@ fn main() -> io::Result<()> {
 
     // The run-time choice, in full view. Both arms produce a different concrete type and both
     // coerce to the same Box<dyn Store> — which is the only reason one variable holds either.
-    let mut store: Box<dyn Store> = match backend.as_str() {
-        "vec" => Box::new(VecStore::default()),
-        "map" => Box::new(MapStore::default()),
+    let store: Shared = match backend.as_str() {
+        "vec" => Arc::new(Mutex::new(VecStore::default())),
+        "map" => Arc::new(Mutex::new(MapStore::default())),
         other => { eprintln!("unknown backend {other:?} (expected: map, vec)"); std::process::exit(2); }
     };
 
     let listener = TcpListener::bind(&addr)?;
-    println!("[server] listening on {addr}, backend {}, one connection at a time", store.name());
+    println!("[server] listening on {addr}, backend {}, one thread per connection",
+             store.lock().unwrap().name());
 
     for stream in listener.incoming() {
-        serve(stream?, store.as_mut())?;
+        let stream = stream?;
+        // Its own binding, deliberately. Cloning inside the closure would move the outer Arc
+        // on the first iteration, and the second would not compile.
+        let store = Arc::clone(&store);
+        thread::spawn(move || {
+            if let Err(e) = serve(stream, store) {
+                eprintln!("[server] connection error: {e}");
+            }
+        });
     }
     Ok(())
 }
